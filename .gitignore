@@ -33,6 +33,7 @@ venv/
 # Office temp files (thesis docs)
 ~$*
 
+
 # OS junk
 Thumbs.db
 desktop.ini
