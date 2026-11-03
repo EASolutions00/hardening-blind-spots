@@ -50,6 +50,60 @@ def test_empty_and_placeholder_values_are_not_populated(value):
     assert not is_populated(value)
 
 
+# --------------------------------------------------------------------------
+# Value keying (DECISIONS 2026-09-29, item 18): a few fields keep their value
+# --------------------------------------------------------------------------
+
+def test_value_keyed_field_keeps_only_the_values_a_rule_looks_for():
+    """Rule 92900 matches GrantedAccess 0x1010 or 0x40. Normal Windows opens
+    lsass.exe with 0x1000 (seen in WIN-EP-01, 2026-11-03). That background must
+    not share a key with the access the rule looks for."""
+    kb = KeyBuilder()
+    rule_value = kb.build_str("Sysmon", 10, {
+        "SourceImage": "x.exe", "TargetImage": "lsass.exe", "GrantedAccess": "0x1010"})
+    background = kb.build_str("Sysmon", 10, {
+        "SourceImage": "svchost.exe", "TargetImage": "lsass.exe", "GrantedAccess": "0x1000"})
+    another = kb.build_str("Sysmon", 10, {
+        "SourceImage": "y.exe", "TargetImage": "lsass.exe", "GrantedAccess": "0x1FFFFF"})
+
+    assert rule_value == "Sysmon-10[GrantedAccess=0x1010,SourceImage,TargetImage]"
+    assert background == "Sysmon-10[GrantedAccess=other,SourceImage,TargetImage]"
+    assert another == background   # every value no rule looks for shares one key
+
+
+def test_value_class_follows_the_rule_pattern_not_the_exact_value():
+    """Rule 92900's pattern (0x1010|0x40) has no anchors, so 0x400 fires it and
+    must not fall in "other". Rule 60118's pattern ^2$ is anchored, so logon
+    type 12 does not fire it (OPEN-QUESTIONS 35)."""
+    kb = KeyBuilder()
+    assert kb.build_str("Sysmon", 10, {
+        "SourceImage": "x.exe", "TargetImage": "lsass.exe", "GrantedAccess": "0x400"}) \
+        == "Sysmon-10[GrantedAccess=0x40,SourceImage,TargetImage]"
+    assert kb.build_str("Security", 4624, {"LogonType": "12"}) \
+        == "Security-4624[LogonType=other]"
+
+
+def test_a_field_no_rule_matches_by_value_is_keyed_by_presence():
+    """No shipped rule reads LogonType in event 4625 (Wazuh 4.14.7), so it keeps
+    presence only."""
+    assert KeyBuilder().build_str("Security", 4625, {"LogonType": "10"}) \
+        == "Security-4625[LogonType]"
+
+
+def test_a_value_change_is_not_reported_as_a_lost_field():
+    """LSA Protection: the event is still written, GrantedAccess is still filled,
+    only its value changes. That is not an emptied field."""
+    before = "Sysmon-10[GrantedAccess=0x1010,SourceImage,TargetImage]"
+    after = "Sysmon-10[GrantedAccess=other,SourceImage,TargetImage]"
+    assert field_loss_pairs([before], [after]) == []
+
+
+def test_an_emptied_value_keyed_field_is_named_without_its_value():
+    before = "Sysmon-10[GrantedAccess=other,SourceImage,TargetImage]"
+    after = "Sysmon-10[SourceImage,TargetImage]"
+    assert field_loss_pairs([before], [after]) == [(before, after, ("GrantedAccess",))]
+
+
 def test_zero_is_populated_not_empty():
     """A numeric zero is a real value, not a missing one.
 
@@ -231,3 +285,25 @@ def test_field_loss_is_caught_by_field_aware_keying():
         [f.key for f in result.by_class(Classification.NEW)],
     )
     assert pairs == [(full, reduced, ("ScriptBlockText",))]
+
+
+def test_analysis_and_report_carry_the_field_loss_pair():
+    """OPEN-QUESTIONS 30. The pairing must happen inside analyse() and reach the
+    report, not only in the demo. Same change as above: ScriptBlockText emptied."""
+    from telos.report import render_analysis
+
+    full = "PowerShell-4104[Path,ScriptBlockText]"
+    reduced = "PowerShell-4104[Path]"
+    vm = VarianceModel.from_control(Phase("control", {
+        full: STABLE, reduced: [0, 0, 0, 0, 0], "anchor": STABLE,
+    }))
+    pre = Phase("pre", {
+        full: [838, 838, 838], reduced: [0, 0, 0], "anchor": [100, 100, 100],
+    })
+    post = Phase("post", {
+        full: [0, 0, 0], reduced: [838, 838, 838], "anchor": [100, 100, 100],
+    })
+
+    result = analyse(pre, post, vm)
+    assert result.field_losses == [(full, reduced, ("ScriptBlockText",))]
+    assert "lost field(s): ScriptBlockText" in render_analysis(result)

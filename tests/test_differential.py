@@ -58,6 +58,17 @@ def test_variance_model_rejects_too_few_control_runs():
         VarianceModel.from_control(Phase("control", {"a": [1, 2]}))
 
 
+def test_variance_model_rejects_an_empty_control_run():
+    """OPEN-QUESTIONS 24. One control run that recorded nothing inflates every
+    key's noise, so real losses would hide inside the band and read UNCHANGED.
+    Control run 4 here recorded no events at all."""
+    with pytest.raises(ValueError, match="control repetition 4 of 5 recorded no events"):
+        VarianceModel.from_control(Phase("control", {
+            "a": [100, 104, 98, 0, 101],
+            "b": [40, 38, 41, 0, 39],
+        }))
+
+
 # --------------------------------------------------------------------------
 # Classification
 # --------------------------------------------------------------------------
@@ -91,8 +102,9 @@ def test_rare_key_is_inconclusive_not_unchanged():
     pre = Phase("pre", {"rare": [2, 2, 2], "big": [100, 100, 100], "gone": [100, 100, 100]})
     # Changed 2026-09-14. This test used to empty every key in the post-change
     # phase, which is now correctly a failed capture and never reaches the
-    # classifier. "big" stays alive so the capture is real, and "gone" is lost
-    # so the gate passes and "rare" is actually classified.
+    # classifier. "big" stays alive so the capture is real. "gone" is lost; it
+    # was there so the old gate would pass and let "rare" be classified. Since
+    # 2026-09-28 every key is classified anyway, and "gone" is simply a loss.
     post = Phase("post", {"rare": [0, 0, 0], "big": [100, 100, 100], "gone": [0, 0, 0]})
     res = analyse(pre, post, vm)
     got = {f.key: f.classification for f in res.findings}
