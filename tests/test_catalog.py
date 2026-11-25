@@ -29,6 +29,19 @@ def test_only_c3_needs_a_reboot():
     assert CHANGES["C3"].reboot and not CHANGES["C1"].reboot and not CHANGES["C5"].reboot
 
 
+def test_known_answer_cases_run_their_scripts_and_confirm_with_verify():
+    """K1 to K3 (DECISIONS 2026-11-26): test cases, each a script in lab/scripts with -Verify,
+    applied like a change. None restarts the guest; K2's -Verify checks the effect itself."""
+    for cid, script in [("K1", "change-K1-audit-logon-off.ps1"), ("K2", "change-K2-cmdline-off.ps1"),
+                        ("K3", "change-K3-audit-process-creation-off.ps1")]:
+        ch = CHANGES[cid]
+        assert ch.apply[0].program == POWERSHELL
+        assert ch.apply[0].args[-1] == rf"C:\telos\{script}"
+        assert ch.verify.args[-2:] == (rf"C:\telos\{script}", "-Verify")
+        assert not ch.reboot
+        assert re.fullmatch(r"[0-9a-f]{64}", ch.script_sha256)
+
+
 def test_config_s_runs_the_defender_script_after_boot():
     assert CONFIG_S[0].args[-1] == r"C:\telos\config-S-defender-off.ps1"
 
@@ -39,6 +52,28 @@ def test_trial_stimulus_runs_test_13_last_then_cleans_up():
     names = [s.name for s in trial_stimulus()]
     assert names == ["T1003.001-1", "T1003.001-2", "T1003.001-13", "T1003.001-cleanup"]
     assert "-TestNumbers 13 " in trial_stimulus()[2].args[-1]
+
+
+def test_pinned_stimulus_signs_in_over_rdp_first_then_runs_the_lsass_tests():
+    """The pinned list (DECISIONS 2026-11-18, OPEN-QUESTIONS 40): the Remote Desktop
+    sign-in from the host first, then the trial's LSASS tests with 13 last."""
+    from telos.catalog import pinned_stimulus
+    from telos.harness import GuestStep, HostStep
+    steps = pinned_stimulus()
+    assert [s.name for s in steps] == ["rdp-signin-30s", "T1003.001-1", "T1003.001-2", "T1003.001-13",
+                                       "T1003.001-cleanup"]
+    assert isinstance(steps[0], HostStep) and all(isinstance(s, GuestStep) for s in steps[1:])
+
+
+def test_rdp_signin_uses_the_stored_credential_and_fails_if_mstsc_closed_early():
+    from telos.catalog import rdp_signin
+    step = rdp_signin()
+    script = step.args[-1]
+    assert step.args[0] == POWERSHELL
+    assert "/v:10.20.10.20" in script and "Start-Sleep -Seconds 30" in script and "Stop-Process" in script
+    assert "HasExited" in script and "exit 1" in script
+    # No password anywhere in the step: mstsc reads the cmdkey credential (COMMANDS 2.12).
+    assert not any(re.search(r"(?i)password|-gp\b|cmdkey|/pass|\.pw\b", a) for a in step.args)
 
 
 def test_parameters_carry_the_pinned_versions_and_the_config():
