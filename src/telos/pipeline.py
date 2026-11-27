@@ -13,7 +13,8 @@ method, and writes three files:
 
 Checks, each a reason the comparison would otherwise be wrong:
 - **Voided runs are left out** and named (the harness voids a run whose tests ran
-  past the window, whose change was not confirmed, or whose window could not be read).
+  past the window, whose change was not confirmed, or whose window could not be read,
+  and, since 2026-11-27, a run outside item 22's void rule; `harness.RunChecks`).
 - **Each phase needs at least `min_runs` valid runs** (3 by design; blueprint).
 - **Every run must have the same `parameters` hash.** Runs with different settings
   (window, snapshot, attack list, rule set) are not comparable (runbook step 11).
@@ -138,7 +139,7 @@ def compare(control_dirs: list, pre_dirs: list, post_dirs: list, rules_dir: str 
     vm = VarianceModel.from_control(control, min_runs=min_runs)
     result = analyse(pre, post, vm)
     index = build_index(load_rules(rules_dir))
-    ranked = rank_impact(result, post, index, fired_after=fired_post)
+    ranked = rank_impact(result, post, index, fired_after=fired_post, fired_before=fired_pre)
     before, after, lost = coverage_change(fired_pre, fired_post, index)
 
     out = Path(out_dir)

@@ -1,12 +1,11 @@
 """The lab's fixed pieces for the harness: the changes, Config S, the first test
 stimulus, and the parameters that are hashed into every run manifest.
 
-Everything here points at files already in the golden image (`golden-base`,
-DECISIONS 2026-11-16): the scripts in `C:\\telos\\` (copied 2026-11-16) and Atomic
-Red Team at its pinned commit in `C:\\AtomicRedTeam\\`. The one exception: the scripts
-of the test cases K1 to K3 (added 2026-11-26) are not in `golden-base` yet
-(OPEN-QUESTIONS 42), so their verify step fails and the harness voids the run until
-they are.
+Everything here points at files already in the golden image (`golden-base-v2`,
+DECISIONS 2026-11-26; docs/GOLDEN-BASE-V2.md): the 8 scripts in `C:\\telos\\`, K1 to K3
+included (copied 2026-11-26, hashes checked in step B3), and Atomic Red Team at its
+pinned commit in `C:\\AtomicRedTeam\\`. The spike's image `golden-base` (2026-11-16) is
+kept; src/spike.py still names it, so the spike can be repeated.
 
 `pinned_stimulus()` is the study's one attack list (DECISIONS 2026-11-18): the Remote
 Desktop sign-in from the host, then the LSASS trial's tests. `trial_stimulus()` alone
@@ -16,11 +15,19 @@ is what the spike of 2026-11-16 used.
 from __future__ import annotations
 
 import hashlib
+import statistics
 from pathlib import Path
 
-from .harness import Change, GuestStep, HostStep, Step
+from .harness import Change, GuestStep, HostStep, RunChecks, Step
 
 POWERSHELL = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+# The golden snapshot every run reverts to, and when it was taken. Change BOTH together, right after a new snapshot is
+# taken: the name goes to the harness (src/capture.py), the time into every run's hashed parameters.
+# golden-base-v2 since 2026-11-26 (DECISIONS 2026-11-26; docs/GOLDEN-BASE-V2.md, steps B8 and C4; COMMANDS 2.18).
+# Before: "golden-base", "2026-11-16T06:59:45Z" (DECISIONS 2026-11-16), the spike's image.
+GOLDEN_SNAPSHOT = "golden-base-v2"
+GOLDEN_BASE_TAKEN = "2026-11-26T13:31:48Z"
 SCRIPTS = Path(__file__).resolve().parents[2] / "lab" / "scripts"
 ART_MODULE = r"C:\AtomicRedTeam\invoke-atomicredteam\Invoke-AtomicRedTeam.psd1"
 ART_ATOMICS = r"C:\AtomicRedTeam\atomics"
@@ -96,6 +103,17 @@ def rdp_signin(seconds: int = RDP_SECONDS) -> HostStep:
     return HostStep(f"rdp-signin-{seconds}s", (POWERSHELL, "-NoProfile", "-Command", script))
 
 
+# Item 22's void rule (DECISIONS 2026-11-27; I accepted both). The fingerprint is the Sysmon 1 events
+# in the window. These are the 5 control runs eval-ctl-1 to eval-ctl-5 (2026-11-26, COMMANDS 2.19), all with the
+# pinned stimulus; the range is their mean plus or minus 3 standard deviations, computed here, not typed in:
+# 110.8 +/- 3 x 10.33 = 79.8 to 141.8, so 80 to 141 events pass. The sign-in step must also exit 0 (it exits 1 when
+# mstsc closed early). The rule is recorded in each run, not hashed (harness.RunChecks).
+CONTROL_FINGERPRINTS = (100, 118, 119, 99, 118)
+_FP_MEAN, _FP_SD = statistics.mean(CONTROL_FINGERPRINTS), statistics.stdev(CONTROL_FINGERPRINTS)
+RUN_CHECKS = RunChecks(fingerprint_min=_FP_MEAN - 3 * _FP_SD, fingerprint_max=_FP_MEAN + 3 * _FP_SD,
+                       must_succeed=(rdp_signin().name,))
+
+
 def pinned_stimulus() -> list[Step]:
     """The one attack list for every run of the study (DECISIONS 2026-11-18; OPEN-QUESTIONS 40).
     The sign-in runs first, because test 13 leaves a second lsass.exe running."""
@@ -106,7 +124,7 @@ def parameters(config: str) -> dict:
     """The pinned values hashed into every run manifest (DECISIONS, pinned table)."""
     return {
         "config": config,                                                  # S = Defender off, N = as is
-        "golden_base": "2026-11-16T06:59:45Z",
+        "golden_base": GOLDEN_BASE_TAKEN,
         "art_commit": "cb486d9a888e921fac5902a06c7b46e420bb14a7",
         "invoke_atomicredteam_commit": "8af478bb9e4637df568ac1e596553b025b16cd1b",
         "sysmon_config_sha256": "02C43AC8EA7B27A9D290C2FE4587A5C184B09FC0AEDA263C2C4E24A4EE43B3AD",

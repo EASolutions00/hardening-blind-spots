@@ -9,7 +9,10 @@ One window, in order (runbook Phase 6):
 
     checks before the run   VMnet2 holds the host's lab address, SSH to SIEM-01 answers,
                             telos-archive disk answers, free space on the host (requirement 9)
-    1-3  reset              revert to the snapshot, start, wait for VMware Tools, settle
+    1-3  reset              revert to the snapshot, start, wait for VMware Tools, settle.
+                            The wait: `checkToolsState`; if it does not say running, vmrun's own
+                            wait on Tools (`getGuestIPAddress -wait`, time-limited), then
+                            `checkToolsState` again (DECISIONS 2026-11-27)
     4    change             post-change runs only: apply, reboot if needed and settle,
                             then confirm in the guest (requirement 11). Before the fence (D2).
     5    START fence
@@ -25,11 +28,12 @@ One window, in order (runbook Phase 6):
 password file at the moment of the call. The password is never stored in an
 object, a log or a file. A person runs the harness; it is not run by an assistant.
 
-**What it does not decide.** Whether a run is voided for a moved stimulus fingerprint
-(OPEN-QUESTIONS 22) is decided later from the spike data; the harness records what
-that needs (exit codes, durations, guest calls, event counts) and voids only on the
-reasons it can know: tests longer than the window, a change not confirmed, a window
-that cannot be read (for example no END fence).
+**When it voids a run.** On the reasons it can know: tests longer than the window, a
+change not confirmed, a window that cannot be read (for example no END fence), a failed
+after-boot step. And, given `RunChecks` (item 22's rule, DECISIONS 2026-11-27), when the
+stimulus fingerprint (Sysmon 1 in the window) is outside the control runs' range or a named
+step did not exit 0. It records exit codes, durations, guest calls and event counts for
+every run.
 """
 
 from __future__ import annotations
@@ -59,9 +63,16 @@ class Result:
     stdout: str = ""
 
 
-def run_command(args: list[str]) -> Result:
-    """The real runner: run a host program and capture its output."""
-    p = subprocess.run(args, capture_output=True, text=True)
+TIMED_OUT = 124      # the return code of a program stopped at its time limit (as GNU `timeout` uses)
+
+
+def run_command(args: list[str], timeout: float | None = None) -> Result:
+    """The real runner: run a host program and capture its output. With `timeout`, a program
+    still running after that many seconds is stopped, and the result has code TIMED_OUT."""
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return Result(TIMED_OUT, "")
     return Result(p.returncode, p.stdout)
 
 
@@ -83,6 +94,48 @@ class HostStep:
 
 
 Step = Union[GuestStep, HostStep]
+
+
+@dataclass(frozen=True)
+class RunChecks:
+    """Item 22's void rule (DECISIONS 2026-11-27), checked once the window is counted.
+
+    A run is voided when its stimulus fingerprint, the Sysmon 1 events (process starts) in the
+    window, is outside [fingerprint_min, fingerprint_max], or when a step named in `must_succeed`
+    did not run or did not exit 0. The rule and the run's fingerprint go into the record, never
+    into the hashed parameters, so runs made before the rule existed keep the same hash."""
+
+    fingerprint_min: float | None = None
+    fingerprint_max: float | None = None
+    must_succeed: tuple[str, ...] = ()
+    fingerprint_prefix: str = "Sysmon-1["
+
+    def fingerprint(self, counts: dict[str, int]) -> int:
+        return sum(n for key, n in counts.items() if key.startswith(self.fingerprint_prefix))
+
+    def passes(self, fingerprint: int) -> bool:
+        lo = float("-inf") if self.fingerprint_min is None else self.fingerprint_min
+        hi = float("inf") if self.fingerprint_max is None else self.fingerprint_max
+        return lo <= fingerprint <= hi
+
+    def void_reasons(self, counts: dict[str, int], steps: list[dict]) -> list[str]:
+        reasons = []
+        fp = self.fingerprint(counts)
+        if not self.passes(fp):
+            reasons.append(f"stimulus fingerprint {fp} (Sysmon 1 in the window) outside "
+                           f"{self.fingerprint_min} to {self.fingerprint_max}")
+        codes = {s["name"]: s["exit_code"] for s in steps}
+        for name in self.must_succeed:
+            if name not in codes:
+                reasons.append(f"step {name} did not run")
+            elif codes[name] != 0:
+                reasons.append(f"step {name} failed (exit code {codes[name]})")
+        return reasons
+
+    def record(self, counts: dict[str, int]) -> dict:
+        return {"rule": "DECISIONS 2026-11-27 (item 22)", "fingerprint": self.fingerprint(counts),
+                "fingerprint_min": self.fingerprint_min, "fingerprint_max": self.fingerprint_max,
+                "must_succeed": list(self.must_succeed)}
 
 
 @dataclass(frozen=True)
@@ -139,8 +192,9 @@ class Lab:
         self.guest_calls = 0
 
     # --- WIN-EP-01 ----------------------------------------------------------
-    def vmrun(self, *args: str) -> Result:
-        return self.run([self.cfg.vmrun, "-T", "ws", *args])
+    def vmrun(self, *args: str, timeout: float | None = None) -> Result:
+        cmd = [self.cfg.vmrun, "-T", "ws", *args]
+        return self.run(cmd) if timeout is None else self.run(cmd, timeout=timeout)
 
     def guest(self, step: GuestStep) -> Result:
         """Run a program in the guest. Counted, because each call writes logons (requirement 10)."""
@@ -152,14 +206,32 @@ class Lab:
     def host(self, step: HostStep) -> Result:
         return self.run(list(step.args))
 
+    def tools_running(self) -> bool:
+        return "running" in self.vmrun("checkToolsState", self.cfg.vmx).stdout
+
     def wait_tools(self) -> None:
+        """Wait until `checkToolsState` says running: one check; if it does not say running yet,
+        vmrun's own wait on Tools (`getGuestIPAddress -wait`, at most tools_timeout_s), then a
+        check every 5 s for at most tools_timeout_s.
+
+        Why the extra wait (DECISIONS 2026-11-27; COMMANDS 2.19): after the host start of
+        2026-11-26 15:51 UTC, `checkToolsState` stayed at "installed" for over 300 s after every
+        start without a window, while Tools ran in the guest. It said "running" only after
+        something had waited on Tools: `getGuestIPAddress -wait` answered in 0.4 s and woke it.
+        Right after a start Tools is not up yet, so in practice the wait runs on every start; it
+        returns as soon as Tools is up. It uses no guest password, starts no program in the
+        guest, and comes before the settle and the START fence, so before any window."""
+        if self.tools_running():
+            return
+        self.vmrun("getGuestIPAddress", self.cfg.vmx, "-wait", timeout=self.cfg.tools_timeout_s)
         waited = 0
         while waited <= self.cfg.tools_timeout_s:
-            if "running" in self.vmrun("checkToolsState", self.cfg.vmx).stdout:
+            if self.tools_running():
                 return
             self.sleep(5)
             waited += 5
-        raise HarnessError(f"VMware Tools not running after {self.cfg.tools_timeout_s} s")
+        raise HarnessError(f"VMware Tools not running after {self.cfg.tools_timeout_s} s "
+                           "(checkToolsState never said running, also after vmrun's own wait)")
 
     def reset_to_known_state(self) -> None:
         """Requirement 5: the one function that returns the endpoint to a known state."""
@@ -265,14 +337,16 @@ def recount(run_dir: str | Path, agent: str = "WIN-EP-01", now: Callable[[], dat
 
 
 def capture(lab: Lab, run_id: str, phase: str, stimulus: list[Step], parameters: dict,
-            change: Change | None = None, extra_reboot: bool = False) -> dict:
+            change: Change | None = None, extra_reboot: bool = False,
+            checks: RunChecks | None = None) -> dict:
     """Run one capture window and write its folder. Returns the manifest.
 
     `extra_reboot` adds one reboot and settle before the START fence with no change,
-    for the spike's Q6 (does a post-change run's extra reboot leave a trace?)."""
+    for the spike's Q6 (does a post-change run's extra reboot leave a trace?).
+    `checks` is item 22's void rule; it is recorded, not hashed (DECISIONS 2026-11-27)."""
     cfg = lab.cfg
     run_started = lab.now()
-    checks = lab.preflight()
+    preflight_checks = lab.preflight()
     lab.guest_calls = 0
     reasons: list[str] = []
 
@@ -328,6 +402,11 @@ def capture(lab: Lab, run_id: str, phase: str, stimulus: list[Step], parameters:
     window, problem = _count_into(run_dir, run_id, cfg.agent, exports)   # requirement 2: END fence arrived
     if problem:
         reasons.append(problem)
+    run_checks = None
+    if checks is not None and window is not None:                     # item 22 (DECISIONS 2026-11-27)
+        counts = json.loads((run_dir / "counts.json").read_text(encoding="utf-8"))["counts"]
+        reasons.extend(checks.void_reasons(counts, steps))
+        run_checks = checks.record(counts)
 
     run_finished = lab.now()
     params = {**parameters, "window_s": cfg.window_s, "settle_s": cfg.settle_s, "drain_s": cfg.drain_s,
@@ -345,7 +424,8 @@ def capture(lab: Lab, run_id: str, phase: str, stimulus: list[Step], parameters:
             "run_seconds": (run_finished - run_started).total_seconds(),
             "start_fence_host_utc": t_start.isoformat(), "end_fence_host_utc": t_end.isoformat(),
             "after_boot": after_boot, "stimulus": steps, "guest_calls": lab.guest_calls,
-            "exports": exports, "window": window, "checks": checks,
+            "exports": exports, "window": window, "checks": preflight_checks,
+            "run_checks": run_checks,
             "void_reasons": reasons, "valid": not reasons,
         },
     }

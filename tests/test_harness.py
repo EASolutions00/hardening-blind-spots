@@ -8,7 +8,11 @@ Each test checks one rule from the runbook or DECISIONS:
 - guest calls are counted (requirement 10) and the password never reaches a file;
 - the export is checked against its hash (step 10);
 - a missing END fence or an unconfirmed change voids the run (requirements 2, 11);
-- a window across midnight exports both dates (step 10).
+- a window across midnight exports both dates (step 10);
+- the wait for VMware Tools wakes a status stuck at "installed", and still ends when Tools
+  never answers (COMMANDS 2.19; DECISIONS 2026-11-27);
+- item 22's void rule: a fingerprint outside its range, or a required step that did not exit 0,
+  voids the run, and the rule never changes the parameters hash (DECISIONS 2026-11-27).
 
     .venv/Scripts/python.exe -m pytest tests -v
 """
@@ -26,7 +30,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from telos.harness import (Change, GuestStep, HarnessError, Lab, LabConfig, Result, capture,
+from telos.harness import (Change, GuestStep, HarnessError, HostStep, Lab, LabConfig, Result, capture,
                            parameters_hash)
 
 from test_archive import fence, logon_type2
@@ -53,10 +57,13 @@ class FakeRunner:
         self.clock, self.archive, self.lab_ip, self.bad_hash = clock, archive_by_date, lab_ip, bad_hash
         self.program_results = program_results or {}
         self.calls: list[tuple[datetime, list[str]]] = []
+        self.timeouts: list[float] = []          # the time limit of every call that had one
         self._gz: dict[str, bytes] = {}
 
-    def __call__(self, args: list[str]) -> Result:
+    def __call__(self, args: list[str], timeout: float | None = None) -> Result:
         self.calls.append((self.clock.now(), list(args)))
+        if timeout is not None:
+            self.timeouts.append(timeout)
         tool = Path(args[0]).name.lower()
         if tool == "ipconfig":
             return Result(0, f"IPv4 Address. . . . . . . . . . . : {self.lab_ip}\n")
@@ -83,7 +90,9 @@ class FakeRunner:
             src, dest = args[-2], Path(args[-1])
             dest.write_bytes(self._gz[src.split(":", 1)[1]])
             return Result(0, "")
-        return Result(0, "")
+        code, seconds = self.program_results.get(tool, (0, 0.0))       # a host step, for example
+        self.clock.sleep(seconds)
+        return Result(code, "")
 
     def vmrun_ops(self) -> list[str]:
         ops = []
@@ -107,13 +116,14 @@ def archive_for(run_id: str, start: str, end: str, inside: str = "2026-11-20T10:
     return [fence("START", run_id, start), logon_type2(inside), fence("END", run_id, end)]
 
 
-def make(tmp_path, *, start=datetime(2026, 11, 20, 10, 0, 0), window_s=600, archive=None, **runner_kw):
+def make(tmp_path, *, start=datetime(2026, 11, 20, 10, 0, 0), window_s=600, archive=None,
+         runner_cls=None, **runner_kw):
     pw = tmp_path / "guest.pw"
     pw.write_text(PASSWORD)
     clock = Clock(start)
     archive = archive or {start.strftime("%Y-%m-%d"): archive_for("run-1", "2026-11-20T10:03:05.0000000Z",
                                                                     "2026-11-20T10:13:05.0000000Z")}
-    runner = FakeRunner(clock, archive, **runner_kw)
+    runner = (runner_cls or FakeRunner)(clock, archive, **runner_kw)
     cfg = LabConfig(vmrun="vmrun", vmx="F:/lab/WIN-EP-01.vmx", snapshot="cfg-suppressed", guest_user="eli",
                     password_file=pw, ssh_key=tmp_path / "key", runs_dir=tmp_path / "runs", window_s=window_s)
     lab = Lab(cfg, runner, now=clock.now, sleep=clock.sleep)
@@ -297,3 +307,135 @@ def test_a_window_across_midnight_exports_both_dates(tmp_path):
     m = capture(lab, "run-1", "pre", ATTACK, PARAMS)
     assert [e["date"] for e in m["record"]["exports"]] == ["2026-11-20", "2026-11-21"]
     assert m["record"]["valid"] is True
+
+
+class StuckToolsRunner(FakeRunner):
+    """The lab after the host start of 2026-11-26 15:51 UTC (COMMANDS 2.19): Tools runs in the guest,
+    but `checkToolsState` says "installed" until something has waited on Tools with
+    `getGuestIPAddress -wait`. With `tools_answer=False`, the wait runs out its time limit instead."""
+
+    def __init__(self, *args, tools_answer: bool = True, **kw):
+        super().__init__(*args, **kw)
+        self.tools_answer, self.woken = tools_answer, False
+
+    def __call__(self, args: list[str], timeout: float | None = None) -> Result:
+        if Path(args[0]).name.lower() == "vmrun" and "checkToolsState" in args:
+            self.calls.append((self.clock.now(), list(args)))
+            return Result(0, "running\n" if self.woken else "installed\n")
+        if Path(args[0]).name.lower() == "vmrun" and "getGuestIPAddress" in args and "-wait" in args:
+            self.calls.append((self.clock.now(), list(args)))
+            if timeout is not None:
+                self.timeouts.append(timeout)
+            if self.tools_answer:
+                self.clock.sleep(15)                    # Tools comes up about 15 s after the start
+                self.woken = True
+                return Result(0, "10.20.10.20\n")
+            self.clock.sleep(timeout or 0)              # the real runner stops vmrun at its limit
+            return Result(124, "")
+        return super().__call__(args, timeout)
+
+
+def test_a_tools_status_stuck_at_installed_is_woken_and_the_run_goes_on(tmp_path):
+    """2026-11-26: eval-ctl-1 stopped twice with 'VMware Tools not running after 300 s' while Tools
+    ran; one `getGuestIPAddress -wait` woke the status in 0.4 s (COMMANDS 2.19)."""
+    lab, runner, _ = make(tmp_path, runner_cls=StuckToolsRunner)
+    m = capture(lab, "run-1", "pre", ATTACK, PARAMS)
+    ops = runner.vmrun_ops()
+    assert ops.index("start") < ops.index("getGuestIPAddress") < ops.index("guest:telos-fence.exe START run-1")
+    assert runner.timeouts == [lab.cfg.tools_timeout_s]          # the wait always has a time limit
+    assert m["record"]["valid"] is True
+
+
+def test_tools_that_never_answer_stop_the_run_before_any_guest_call(tmp_path):
+    lab, runner, clock = make(tmp_path, runner_cls=StuckToolsRunner, tools_answer=False)
+    began = clock.now()
+    with pytest.raises(HarnessError, match="VMware Tools not running"):
+        capture(lab, "run-1", "pre", ATTACK, PARAMS)
+    assert runner.timeouts == [lab.cfg.tools_timeout_s]          # the wait was tried, with its limit
+    assert not any("runProgramInGuest" in a for _, a in runner.calls)
+    assert not (tmp_path / "runs" / "run-1").exists()            # no data
+    assert clock.now() - began <= timedelta(seconds=2 * lab.cfg.tools_timeout_s + 10)   # it always ends
+
+
+def test_a_working_tools_status_needs_no_extra_wait(tmp_path):
+    """When the first check already says "running", the harness goes on at once, with no extra wait."""
+    lab, runner, _ = make(tmp_path)
+    capture(lab, "run-1", "pre", ATTACK, PARAMS)
+    assert "getGuestIPAddress" not in runner.vmrun_ops()
+
+
+def test_the_real_runner_stops_a_program_that_passes_its_time_limit():
+    from telos.harness import TIMED_OUT, run_command
+    r = run_command([sys.executable, "-c", "import time; time.sleep(30)"], timeout=0.5)
+    assert r.returncode == TIMED_OUT
+
+
+# --- item 22's void rule (DECISIONS 2026-11-27) ---------------------------------
+
+def process_start(time: str) -> str:
+    """One Sysmon 1 event, a process start inside the window."""
+    from test_archive import SYSMON, line
+    return line(SYSMON, "1", time, {"image": "C:\\\\x\\\\a.exe", "commandLine": "a.exe"})
+
+
+def archive_with_processes(n: int) -> dict[str, list[str]]:
+    starts = [process_start(f"2026-11-20T10:05:{i:02d}.0000000Z") for i in range(n)]
+    return {"2026-11-20": [fence("START", "run-1", "2026-11-20T10:03:05.0000000Z"), *starts,
+                           fence("END", "run-1", "2026-11-20T10:13:05.0000000Z")]}
+
+
+SIGNIN = HostStep("rdp-signin-30s", ("rdp.exe",))
+
+
+def test_a_fingerprint_outside_its_range_voids_the_run(tmp_path):
+    from telos.harness import RunChecks
+    lab, _, _ = make(tmp_path, archive=archive_with_processes(3))
+    m = capture(lab, "run-1", "pre", ATTACK, PARAMS, checks=RunChecks(fingerprint_min=10, fingerprint_max=20))
+    assert m["record"]["valid"] is False
+    assert any("fingerprint" in r for r in m["record"]["void_reasons"])
+
+
+def test_a_required_step_that_did_not_exit_0_voids_the_run(tmp_path):
+    """The sign-in step exits 1 when mstsc closed before its 30 s, so the sign-in did not hold."""
+    from telos.harness import RunChecks
+    lab, _, _ = make(tmp_path, archive=archive_with_processes(3), program_results={"rdp.exe": (1, 30.0)})
+    m = capture(lab, "run-1", "pre", [SIGNIN, *ATTACK], PARAMS,
+                checks=RunChecks(fingerprint_min=0, fingerprint_max=1000, must_succeed=("rdp-signin-30s",)))
+    assert m["record"]["valid"] is False
+    assert any("rdp-signin-30s" in r and "exit code 1" in r for r in m["record"]["void_reasons"])
+
+
+def test_a_run_that_passes_the_rule_stays_valid_and_records_the_rule(tmp_path):
+    from telos.harness import RunChecks
+    lab, _, _ = make(tmp_path, archive=archive_with_processes(3))
+    rule = RunChecks(fingerprint_min=0, fingerprint_max=1000, must_succeed=("rdp-signin-30s",))
+    m = capture(lab, "run-1", "pre", [SIGNIN, *ATTACK], PARAMS, checks=rule)
+    assert m["record"]["valid"] is True
+    rc = m["record"]["run_checks"]
+    assert rc["fingerprint"] >= 3 and rc["fingerprint_min"] == 0 and rc["must_succeed"] == ["rdp-signin-30s"]
+
+
+def test_the_void_rule_never_changes_the_parameters_hash(tmp_path):
+    """The 5 control runs were made before the rule existed; the runs after must keep their hash."""
+    from telos.harness import RunChecks
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    a_lab, _, _ = make(tmp_path / "a", archive=archive_with_processes(3))
+    b_lab, _, _ = make(tmp_path / "b", archive=archive_with_processes(3))
+    without = capture(a_lab, "run-1", "pre", ATTACK, PARAMS)
+    with_rule = capture(b_lab, "run-1", "pre", ATTACK, PARAMS, checks=RunChecks(fingerprint_min=0, fingerprint_max=9))
+    assert with_rule["parameters_sha256"] == without["parameters_sha256"]
+    assert "run_checks" not in with_rule["parameters"]
+
+
+def test_the_catalogs_range_is_the_control_mean_plus_or_minus_3_sd():
+    """From eval-ctl-1 to eval-ctl-5 (COMMANDS 2.19): 100, 118, 119, 99, 118."""
+    import statistics
+    from telos.catalog import CONTROL_FINGERPRINTS, RUN_CHECKS, rdp_signin
+    assert CONTROL_FINGERPRINTS == (100, 118, 119, 99, 118)
+    m, sd = statistics.mean(CONTROL_FINGERPRINTS), statistics.stdev(CONTROL_FINGERPRINTS)
+    assert RUN_CHECKS.fingerprint_min == pytest.approx(m - 3 * sd)
+    assert RUN_CHECKS.fingerprint_max == pytest.approx(m + 3 * sd)
+    assert RUN_CHECKS.passes(80) and not RUN_CHECKS.passes(79)
+    assert RUN_CHECKS.passes(141) and not RUN_CHECKS.passes(142)
+    assert RUN_CHECKS.must_succeed == (rdp_signin().name,)
