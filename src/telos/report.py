@@ -12,6 +12,7 @@ import json
 from collections.abc import Mapping
 
 from .baseline import BaselineFinding
+from .gitinfo import describe
 from .impact import ImpactFinding
 from .index import RuleIndex
 from .model import AnalysisResult, Classification, ProfileOutcome
@@ -208,12 +209,32 @@ def coverage_change(fired_before: Mapping[str, int], fired_after: Mapping[str, i
     return before, after, sorted(before - after)
 
 
+def coverage_percentage(before: set[str], lost: list[str]) -> dict:
+    """The form's percentage (DECISIONS 2026-11-27 and 2026-12-03): techniques whose alerts fired
+    before the change and not after, divided by techniques whose alerts fired before.
+
+    A technique still counts as detected while any other alerting rule for it fired after the
+    change, so the percentage can understate a loss (C3, OPEN-QUESTIONS 44). `percent` is None
+    when no alert fired before: there is nothing to lose a share of."""
+    n_before, n_lost = len(before), len(lost)
+    percent = round(100.0 * n_lost / n_before, 1) if n_before else None
+    return {"lost": n_lost, "before": n_before, "percent": percent}
+
+
 def render_coverage(before: set[str], after: set[str], lost: list[str]) -> str:
     """FINAL's fourth section: techniques covered by an alert that fired, before and after."""
     out = [LINE, "COVERAGE CHANGE  (techniques with at least one alert that fired)", LINE, ""]
     out.append(f"  before the change   {len(before)}: {', '.join(sorted(before)) or '-'}")
     out.append(f"  after the change    {len(after)}: {', '.join(sorted(after)) or '-'}")
     out.append(f"  no longer detected  {len(lost)}: {', '.join(lost) or '-'}")
+    pct = coverage_percentage(before, lost)
+    if pct["percent"] is None:
+        out.append("  percentage no longer detected: not applicable (no alert fired before the change)")
+    else:
+        out.append(f"  percentage no longer detected: {pct['percent']:g}% "
+                   f"({pct['lost']} of {pct['before']} techniques whose alerts fired before)")
+    out.append("  A technique still counts as detected while another of its rules fired, so this can")
+    out.append("  understate a loss; the ranked list above shows each lost alert.")
     out.append("")
     return "\n".join(out)
 
@@ -222,20 +243,38 @@ def render_reproducibility(repro: dict) -> str:
     """FINAL's sixth section: everything needed to repeat or check this comparison."""
     out = [LINE, "REPRODUCIBILITY RECORD", LINE, ""]
     out.append(f"  parameters sha256   {repro['parameters_sha256']}")
+    out.append("    What it covers: exactly the parameters listed below, and nothing else. It was recomputed from each")
+    out.append("    run's own parameters before the comparison. It does not cover each run's code version, its run")
+    out.append("    checks or the analysis settings: those are recorded beside it, below (DECISIONS 2026-11-28).")
     out.append(f"  analyser version    {repro['analyser_version']}  (git commit of the repository)")
+    export = repro.get("rule_export")
+    if export:
+        state = ("not pinned in the runs, so not compared" if export["matches_runs"] is None
+                 else "MATCHES the value pinned in the runs")
+        out.append(f"  rule export         SHA256 {export['sha256']}")
+        out.append(f"                      computed from {export['folder']}: {state}")
+    settings = repro.get("analysis_settings")
+    if settings:
+        out.append("  analysis settings (the code's values, not hashed):")
+        out.append(f"    alpha {settings['alpha']}; REDUCED needs a ratio of at most {settings['max_ratio']} and a drop "
+                   f"above {settings['noise_sigmas']} x the key's CoV;")
+        out.append(f"    at least {settings['min_pre_count']} events before for a partial drop; "
+                   f"at least {settings['min_control_runs']} control runs")
     out.append("  parameters (hashed, the same in every run compared):")
     for k, v in sorted(repro["parameters"].items()):
         out.append(f"    {k:<22} {json.dumps(v)}")
     out.append("  runs (raw counts in each run's counts.json, settings in its run_manifest.json):")
     for r in repro["runs"]:
         state = "used" if r["valid"] else "LEFT OUT (voided)"
-        out.append(f"    {r['phase']:<8} {r['run_id']:<24} {state:<18} {r['folder']}")
+        code = describe(r.get("code_commit"), r.get("code_dirty"))
+        out.append(f"    {r['phase']:<8} {r['run_id']:<24} {state:<18} code {code:<12} {r['folder']}")
     out.append("")
     return "\n".join(out)
 
 
 def findings_json(result: AnalysisResult, ranked: list[ImpactFinding],
-                  lost_techniques: list[str] | None = None, reproducibility: dict | None = None) -> str:
+                  lost_techniques: list[str] | None = None, reproducibility: dict | None = None,
+                  coverage_before: set[str] | None = None) -> str:
     """The findings as JSON, for a ticketing system (FINAL, Exports)."""
     data = {
         "outcome": result.outcome.value,
@@ -255,6 +294,8 @@ def findings_json(result: AnalysisResult, ranked: list[ImpactFinding],
         } for i, h in enumerate(ranked, 1)],
         "coverage_lost": list(lost_techniques or []),
     }
+    if coverage_before is not None:
+        data["coverage_percentage"] = coverage_percentage(coverage_before, list(lost_techniques or []))
     if reproducibility is not None:
         data["reproducibility"] = reproducibility
     return json.dumps(data, indent=2)

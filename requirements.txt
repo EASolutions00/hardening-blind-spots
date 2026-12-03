@@ -10,6 +10,13 @@ pandas==3.0.5     # tabular output (not yet used by the core)
 PyYAML==6.0.3     # rule parsing, for the dependency index (not yet written)
 pytest==9.1.1     # tests
 
+# Added 2026-12-04 for the window (Module 5); I chose them (DECISIONS 2026-12-04).
+# Not used by the analysis: no measurement depends on these two. Essentials only: it holds
+# Qt Widgets; the full "PySide6" package also installs PySide6-Addons, which the window does not use.
+# Wheels 81.9 MB and 1.3 MB from PyPI. License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only.
+PySide6-Essentials==6.12.1   # the window: Qt for Python
+shiboken6==6.12.1            # PySide6's binding layer, same version
+
 # Not needed. scipy.stats.false_discovery_control provides Benjamini-Hochberg,
 # so statsmodels is not required. scikit-learn was listed in the original plan
 # for Cohen's kappa, which belonged to T3 and is no longer in scope.

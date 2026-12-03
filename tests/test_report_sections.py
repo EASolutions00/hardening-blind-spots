@@ -21,7 +21,7 @@ from telos import Classification, Phase
 from telos.impact import rank_impact
 from telos.index import build_index, load_rules
 from telos.model import AnalysisResult, Finding, ProfileOutcome
-from telos.report import (comparison_csv, coverage_change, findings_json, render_coverage,
+from telos.report import (comparison_csv, coverage_change, coverage_percentage, findings_json, render_coverage,
                           render_impact, render_verdict)
 
 from test_impact import INJECTION, LSASS_READ, NO_RULE, PROCESS, RULES
@@ -116,6 +116,20 @@ def test_coverage_change_lists_techniques_that_fired_before_and_not_after(index)
     assert after == {"T1003.001"}
     assert lost == ["T1055"]
     assert "T1055" in render_coverage(before, after, lost)
+
+
+def test_the_percentage_is_techniques_lost_over_techniques_that_alerted_before(index):
+    """DECISIONS 2026-11-27 and 2026-12-03. K1 in the evaluation: 3 of 11, 27.3%."""
+    assert coverage_percentage({f"T{i}" for i in range(11)}, ["T0", "T1", "T2"]) == \
+        {"lost": 3, "before": 11, "percent": 27.3}
+    assert coverage_percentage({"T1055"}, []) == {"lost": 0, "before": 1, "percent": 0.0}
+    assert coverage_percentage(set(), [])["percent"] is None
+    before, after, lost = coverage_change({"92403": 1, "99001": 2}, {"99001": 2}, index)
+    text = render_coverage(before, after, lost)
+    assert "percentage no longer detected: 50% (1 of 2 techniques whose alerts fired before)" in text
+    assert "not applicable" in render_coverage(set(), set(), [])
+    data = json.loads(findings_json(result(), [], lost, coverage_before=before))
+    assert data["coverage_percentage"] == {"lost": 1, "before": 2, "percent": 50.0}
 
 
 # --- exports -----------------------------------------------------------------
